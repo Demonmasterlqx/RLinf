@@ -465,12 +465,15 @@ class FSDPModelManager:
             parameter_names=[name for name, _ in entries],
             shadow_device="cpu",
         )
-        torch.cuda.empty_cache()
+        retain_cache = bool(self._cfg.get("cuda_memory_reserve_gib", 0))
+        if not retain_cache:
+            torch.cuda.empty_cache()
         self._logger.info(
             "[FSDP] Initialized FP32 model EMA decay=%s local_parameter_shards=%d "
-            "shadow_device=cpu and released unused CUDA cache",
+            "shadow_device=cpu retain_cuda_cache=%s",
             self._model_weight_ema.decay,
             len(entries),
+            retain_cache,
         )
 
     @staticmethod

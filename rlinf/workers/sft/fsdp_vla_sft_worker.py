@@ -29,6 +29,7 @@ from rlinf.data.openpi_cotrain import (
     domain_loss_metrics,
 )
 from rlinf.models.embodiment.base_policy import ForwardType
+from rlinf.utils.cuda_memory_reservation import cuda_cache_reserved
 from rlinf.utils.utils import get_rng_state, set_rng_state
 from rlinf.workers.sft.fsdp_sft_worker import FSDPSftWorker
 
@@ -240,11 +241,12 @@ class FSDPVlaSftWorker(FSDPSftWorker):
             batch = dict(batch)
             domain = batch.pop("domain")
         if not getattr(self, "_released_cuda_cache_before_first_forward", False):
-            torch.cuda.empty_cache()
+            if not cuda_cache_reserved():
+                torch.cuda.empty_cache()
             self._released_cuda_cache_before_first_forward = True
             self._logger.info(
-                "[FSDP] Released unused CUDA cache immediately before first VLA "
-                "training forward"
+                "[FSDP] CUDA cache before first VLA forward: reserved=%s",
+                cuda_cache_reserved(),
             )
         with self.amp_context:
             output = self.model(forward_type=ForwardType.SFT, data=batch)

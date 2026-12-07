@@ -29,6 +29,7 @@ from torch.distributed.tensor import DTensor
 from torch.optim import Optimizer
 
 from rlinf.scheduler import Worker
+from rlinf.utils.cuda_memory_reservation import cuda_cache_reserved
 from rlinf.utils.metric_utils import compute_embodied_loss_masks
 from rlinf.utils.tabero_ppo_boundary import (
     TABERO_PPO_BOUNDARY_CONTRACTS,
@@ -41,7 +42,8 @@ def clear_memory(sync=True):
         Worker.torch_platform.synchronize()
     gc.collect()
     Worker.torch_platform.ipc_collect()
-    Worker.torch_platform.empty_cache()
+    if not cuda_cache_reserved():
+        Worker.torch_platform.empty_cache()
 
 
 def apply_func_to_dict(func, dictionary):

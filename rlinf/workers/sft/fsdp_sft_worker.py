@@ -14,6 +14,7 @@
 
 import logging
 import os
+import shutil
 from abc import abstractmethod
 from typing import Any
 
@@ -26,10 +27,11 @@ from rlinf.data.utils import forward_set_epoch
 from rlinf.hybrid_engines.fsdp.fsdp_model_manager import FSDPModelManager
 from rlinf.models import get_model
 from rlinf.scheduler import Cluster, Worker
+from rlinf.utils.cuda_memory_reservation import CudaMemoryReservation
 from rlinf.utils.distributed import all_reduce_dict
 from rlinf.utils.metric_utils import append_to_dict
 from rlinf.utils.placement import HybridComponentPlacement
-from rlinf.utils.utils import clear_memory
+from rlinf.utils.utils import clear_memory, get_rng_state, set_rng_state
 
 
 class FSDPSftWorker(FSDPModelManager, Worker):
@@ -77,12 +79,23 @@ class FSDPSftWorker(FSDPModelManager, Worker):
             self.eval_data_loader = None
 
         self.global_step = 0
+        self._cuda_memory_reservation = None
+        self._cuda_memory_warmed = False
         # set the dataloader epoch and data iter offset
         self._data_epoch = 0
         self._data_iter_offset = 0
 
     def init_worker(self):
         self.setup_model_and_optimizer()
+
+        reserve_gib = self.cfg.actor.get("cuda_memory_reserve_gib", 0)
+        if reserve_gib:
+            if self.cfg.actor.get("enable_offload", False):
+                raise ValueError(
+                    "CUDA memory reservation is incompatible with SFT offload."
+                )
+            self._cuda_memory_reservation = CudaMemoryReservation(reserve_gib)
+            self._cuda_memory_reservation.begin_warmup()
 
         if self.cfg.actor.get("enable_offload", False):
             self.offload_param_and_grad()
@@ -159,7 +172,56 @@ class FSDPSftWorker(FSDPModelManager, Worker):
                     batch = next(self.data_iter)
                     self._data_iter_offset = 1
 
-                loss, step_metrics = self.get_train_model_output(batch)
+                if (
+                    self._cuda_memory_reservation is not None
+                    and not self._cuda_memory_warmed
+                ):
+                    rng_state = get_rng_state()
+                    warmup_loss, _ = self.get_train_model_output(batch)
+                    warmup_value = warmup_loss.detach().item()
+                    with self.before_micro_batch(self.model, is_last_micro_batch=True):
+                        self.grad_scaler.scale(warmup_loss).backward()
+                    self.optimizer.zero_grad(set_to_none=True)
+                    del warmup_loss
+                    # DCP also allocates staging buffers while writing. Exercise
+                    # the complete save path before fixing the retained cache.
+                    self._cuda_memory_reservation.begin_warmup()
+                    warmup_path = os.path.join(
+                        self.cfg.runner.logger.log_path, ".cuda_cache_warmup"
+                    )
+                    FSDPModelManager.save_checkpoint(
+                        self, warmup_path, step=self.global_step
+                    )
+                    torch.distributed.barrier()
+                    if self._rank == 0:
+                        shutil.rmtree(warmup_path)
+                    torch.distributed.barrier()
+                    # Saving changes FSDP's parameter views. Warm the subsequent
+                    # training path as well before measuring the retained cache.
+                    set_rng_state(rng_state)
+                    warmup_loss, _ = self.get_train_model_output(batch)
+                    warmup_value = warmup_loss.detach().item()
+                    with self.before_micro_batch(self.model, is_last_micro_batch=True):
+                        self.grad_scaler.scale(warmup_loss).backward()
+                    self.optimizer.zero_grad(set_to_none=True)
+                    del warmup_loss
+                    set_rng_state(rng_state)
+                    self._cuda_memory_reservation.reserve()
+                    self._cuda_memory_warmed = True
+                    self._logger.info(
+                        "CUDA reservation after training/checkpoint warmup; "
+                        "no optimizer/EMA update, RNG restored: %s",
+                        self._cuda_memory_reservation.metrics(),
+                    )
+                    loss, step_metrics = self.get_train_model_output(batch)
+                    self._logger.info(
+                        "CUDA warmup loss replay: warmup=%.10g training=%.10g difference=%.10g",
+                        warmup_value,
+                        loss.detach().item(),
+                        abs(warmup_value - loss.detach().item()),
+                    )
+                else:
+                    loss, step_metrics = self.get_train_model_output(batch)
                 append_to_dict(metrics, step_metrics)
 
                 loss = loss / self.gradient_accumulation
@@ -190,6 +252,14 @@ class FSDPSftWorker(FSDPModelManager, Worker):
             train_metrics = all_reduce_dict(
                 train_metrics, op=torch.distributed.ReduceOp.AVG
             )
+
+            if self._cuda_memory_reservation is not None:
+                train_metrics.update(
+                    {
+                        f"{key}_rank{self._rank}": value
+                        for key, value in self._cuda_memory_reservation.metrics().items()
+                    }
+                )
 
             return train_metrics
 
