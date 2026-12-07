@@ -75,7 +75,7 @@ env:
           coefficient: 10.0
           min_effort: 0.0
           max_effort: 100.0
-          min_reward: -1.0
+          min_reward: 0.0
           max_reward: 1.0
           min_valid_samples: 4
           contact_epsilon: 1.0
