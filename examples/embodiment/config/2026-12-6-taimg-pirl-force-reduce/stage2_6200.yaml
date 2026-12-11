@@ -1,0 +1,11 @@
+# @package _global_
+# Continue the same Stage2 run from step2200 for 4,000 more rollout rounds.
+defaults:
+- stage2
+- _self_
+runner:
+  max_epochs: 6200
+  max_steps: 6200
+  resume_dir: ${runner.logger.log_path}/${runner.logger.experiment_name}/checkpoints/global_step_2200
+  logger:
+    log_start_step: 2200
