@@ -31,6 +31,7 @@ from rlinf.config import (
 )
 from rlinf.envs.isaaclab.isaaclab_env import IsaaclabBaseEnv
 from rlinf.envs.isaaclab.tasks.realworld_tabero_tacfield import (
+    _REALWORLD_ENV_IDS,
     IsaaclabRealWorldTaberoTacFieldEnv,
     _build_state,
     _load_task_contract,
@@ -292,6 +293,29 @@ def test_task_contract_selects_only_vitasoy_success_branch():
     assert len(goals[0]["any_of"]) == 1
     assert goals[0]["any_of"][0]["ref_obj"] == "target_object_1"
     assert goals[0]["any_of"][0]["target"] == "target_object_4"
+
+
+def test_task_contract_loads_real_plus_tube_goal_and_env_dispatch():
+    config_dir = REPO_ROOT / "Tabero_X/benchmarks/datasets/realworld/config"
+    prompt, goals = _load_task_contract(
+        config_dir,
+        task_suite="real_plus",
+        task_id=3,
+        target_object="tube",
+        task_description=(
+            "Pick up the capped tube and insert it upright into the second hole "
+            "from the left."
+        ),
+    )
+    assert prompt.startswith("Pick up the capped tube")
+    assert goals[0]["relationship"] == "inserted"
+    assert goals[0]["ref_obj"] == "tube"
+    assert _REALWORLD_ENV_IDS[("gentle_grasp", 6)].endswith(
+        "GentleGrasp-XarmUmi-Hybrid-Tactile-v0"
+    )
+    assert _REALWORLD_ENV_IDS[("real_plus", 3)].endswith(
+        "RealPlus-XarmUmi-Hybrid-Tactile-v0"
+    )
 
 
 def test_marker_history_builds_reference_plus_eight_current_frames():

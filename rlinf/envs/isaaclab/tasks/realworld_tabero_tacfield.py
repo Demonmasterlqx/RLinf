@@ -15,7 +15,7 @@
 """RLinf adapter for the Tabero_X XArm UMI RealWorld tactile environment.
 
 This module is intentionally independent from ``tabero_tacfield.py``. It owns
-the fixed Task-6 contract, success reward, terminal-safe chunk boundary,
+the RealWorld task contract, success reward, terminal-safe chunk boundary,
 observation conversion, and Hybrid action validation.
 """
 
@@ -48,9 +48,15 @@ from .tabero_force_reward import (
 )
 
 REALWORLD_ENV_ID = "Isaac-RealWorld-GentleGrasp-XarmUmi-Hybrid-Tactile-v0"
+REALPLUS_ENV_ID = "Isaac-RealWorld-RealPlus-XarmUmi-Hybrid-Tactile-v0"
 REALWORLD_TASK_SUITE = "gentle_grasp"
 REALWORLD_TASK_ID = 6
 REALWORLD_TACTILE_BACKEND = "taxim_fots"
+
+_REALWORLD_ENV_IDS = {
+    ("gentle_grasp", 6): REALWORLD_ENV_ID,
+    ("real_plus", 3): REALPLUS_ENV_ID,
+}
 
 REALWORLD_ACTION_DIM = 13
 REALWORLD_ACTION_HORIZON = 10
@@ -416,8 +422,10 @@ def _load_task_contract(
     *,
     target_object: str,
     task_description: str,
+    task_suite: str = REALWORLD_TASK_SUITE,
+    task_id: int = REALWORLD_TASK_ID,
 ) -> tuple[str, list[dict[str, Any]]]:
-    config_path = config_dir / f"{REALWORLD_TASK_SUITE}.json"
+    config_path = config_dir / f"{task_suite}.json"
     if not config_path.is_file():
         raise FileNotFoundError(f"RealWorld task config not found: {config_path}")
 
@@ -432,16 +440,43 @@ def _load_task_contract(
             task
             for task in tasks
             if isinstance(task, dict)
-            and int(task.get("task_id", -1)) == REALWORLD_TASK_ID
+            and int(task.get("task_id", -1)) == task_id
         ),
         None,
     )
     if task_entry is None:
         raise ValueError(
-            f"RealWorld {REALWORLD_TASK_SUITE} Task {REALWORLD_TASK_ID} is missing "
+            f"RealWorld {task_suite} Task {task_id} is missing "
             f"from {config_path}."
         )
     configured_description = str(task_description).strip()
+    goals = task_entry.get("goals")
+    if not isinstance(goals, list) or not goals:
+        raise ValueError(
+            f"RealWorld {task_suite} Task {task_id} must "
+            "define non-empty goals."
+        )
+
+    if task_suite == "real_plus":
+        expected_object = str(task_entry.get("object_name", "")).strip()
+        expected_description = str(task_entry.get("language_instruction", "")).strip()
+        if target_object != expected_object:
+            raise ValueError(
+                f"RealWorld {task_suite} Task {task_id} target_object mismatch: "
+                f"expected={expected_object!r}, got={target_object!r}."
+            )
+        if configured_description != expected_description:
+            raise ValueError(
+                f"RealWorld {task_suite} Task {task_id} prompt mismatch: "
+                f"expected={expected_description!r}, got={configured_description!r}."
+            )
+        return configured_description, _clone_nested(goals)
+
+    if task_suite != REALWORLD_TASK_SUITE or task_id != REALWORLD_TASK_ID:
+        raise ValueError(
+            f"Unsupported RealWorld task contract: suite={task_suite!r}, "
+            f"task_id={task_id}."
+        )
     expected_description = REALWORLD_TARGET_PROMPTS.get(target_object)
     if expected_description is None:
         raise ValueError(
@@ -453,12 +488,6 @@ def _load_task_contract(
             "RealWorld Task 6 target prompt mismatch: "
             f"target={target_object!r}, expected={expected_description!r}, "
             f"got={configured_description!r}."
-        )
-    goals = task_entry.get("goals")
-    if not isinstance(goals, list) or not goals:
-        raise ValueError(
-            f"RealWorld {REALWORLD_TASK_SUITE} Task {REALWORLD_TASK_ID} must "
-            "define non-empty goals."
         )
     matching_branches = []
     for goal in goals:
@@ -1159,7 +1188,7 @@ class _RealWorldTactileImageHistory:
 
 
 class IsaaclabRealWorldTaberoTacFieldEnv(IsaaclabBaseEnv):
-    """Independent RLinf wrapper for XArm UMI GentleGrasp Task 6."""
+    """Independent RLinf wrapper for XArm UMI RealWorld task subprocesses."""
 
     def __init__(
         self,
@@ -1173,16 +1202,20 @@ class IsaaclabRealWorldTaberoTacFieldEnv(IsaaclabBaseEnv):
         env_id = str(_cfg_get(init_params, "id", ""))
         if env_id != REALWORLD_ENV_ID:
             raise ValueError(
-                f"RealWorld wrapper supports only {REALWORLD_ENV_ID!r}; got {env_id!r}."
+                "RealWorld multi-task wrapper requires the common adapter id "
+                f"{REALWORLD_ENV_ID!r}; got {env_id!r}."
             )
 
         task_suite = str(_cfg_get(init_params, "task_suite", REALWORLD_TASK_SUITE))
         task_id = int(_cfg_get(init_params, "task_id", REALWORLD_TASK_ID))
-        if task_suite != REALWORLD_TASK_SUITE or task_id != REALWORLD_TASK_ID:
+        try:
+            isaaclab_env_id = _REALWORLD_ENV_IDS[(task_suite, task_id)]
+        except KeyError as error:
             raise ValueError(
-                "RealWorld wrapper v1 is fixed to gentle_grasp Task 6; "
+                "RealWorld wrapper supports only gentle_grasp Task 6 and "
+                "real_plus Task 3; "
                 f"got suite={task_suite!r}, task_id={task_id}."
-            )
+            ) from error
 
         tactile_backend = (
             str(_cfg_get(init_params, "tactile_backend", REALWORLD_TACTILE_BACKEND))
@@ -1339,6 +1372,9 @@ class IsaaclabRealWorldTaberoTacFieldEnv(IsaaclabBaseEnv):
         _validate_extension_path(self._extension_path)
         self._config_dir = _required_directory(init_params, "realworld_config_dir")
         self._assets_dir = _required_directory(init_params, "realworld_assets_dir")
+        self._task_suite = task_suite
+        self._task_id = task_id
+        self._isaaclab_env_id = isaaclab_env_id
         self._tactile_backend = tactile_backend
         diagnostics_path = str(
             _cfg_get(init_params, "gripper_diagnostics_path", "")
@@ -1359,6 +1395,8 @@ class IsaaclabRealWorldTaberoTacFieldEnv(IsaaclabBaseEnv):
             self._config_dir,
             target_object=target_object,
             task_description=configured_task_description,
+            task_suite=task_suite,
+            task_id=task_id,
         )
         self._marker_history = _RealWorldMarkerHistory(num_envs)
         self._tactile_image_history = _RealWorldTactileImageHistory(num_envs)
@@ -1378,10 +1416,10 @@ class IsaaclabRealWorldTaberoTacFieldEnv(IsaaclabBaseEnv):
     def _make_env_function(self):
         def make_env_isaaclab():
             os.environ.pop("DISPLAY", None)
-            os.environ["REALWORLD_TASK_SUITE"] = REALWORLD_TASK_SUITE
-            os.environ["REALWORLD_TASK_ID"] = str(REALWORLD_TASK_ID)
-            os.environ["TASK_SUITE"] = REALWORLD_TASK_SUITE
-            os.environ["TASK_ID"] = str(REALWORLD_TASK_ID)
+            os.environ["REALWORLD_TASK_SUITE"] = self._task_suite
+            os.environ["REALWORLD_TASK_ID"] = str(self._task_id)
+            os.environ["TASK_SUITE"] = self._task_suite
+            os.environ["TASK_ID"] = str(self._task_id)
             os.environ["REALWORLD_CONFIG_DIR"] = str(self._config_dir)
             os.environ["REALWORLD_ASSETS_DATA_DIR"] = str(self._assets_dir)
             os.environ["TACTILE_BACKEND"] = self._tactile_backend
@@ -1402,7 +1440,7 @@ class IsaaclabRealWorldTaberoTacFieldEnv(IsaaclabBaseEnv):
                     self._extension_path,
                 )
                 isaac_env_cfg = load_cfg_from_registry(
-                    self.isaaclab_env_id, "env_cfg_entry_point"
+                    self._isaaclab_env_id, "env_cfg_entry_point"
                 )
                 _validate_hybrid_action_cfg(isaac_env_cfg)
                 success_term_cfg = getattr(
@@ -1412,7 +1450,7 @@ class IsaaclabRealWorldTaberoTacFieldEnv(IsaaclabBaseEnv):
                 )
                 if success_term_cfg is None:
                     raise ValueError(
-                        "RealWorld Task 6 environment has no success termination term."
+                        "RealWorld environment has no success termination term."
                     )
                 raw_success_func = success_term_cfg.func
                 raw_success_params = dict(success_term_cfg.params)
@@ -1421,11 +1459,11 @@ class IsaaclabRealWorldTaberoTacFieldEnv(IsaaclabBaseEnv):
                     != "realworld_goals_reached"
                 ):
                     raise ValueError(
-                        "RealWorld Task 6 success must use realworld_goals_reached."
+                        "RealWorld success must use realworld_goals_reached."
                     )
                 if not raw_success_params.get("goals"):
                     raise ValueError(
-                        "RealWorld Task 6 success must contain non-empty task goals."
+                        "RealWorld success must contain non-empty task goals."
                     )
                 raw_success_params["goals"] = _clone_nested(self._success_goals)
                 success_term_cfg.func = _make_consecutive_success_term(ManagerTermBase)
@@ -1503,7 +1541,7 @@ class IsaaclabRealWorldTaberoTacFieldEnv(IsaaclabBaseEnv):
                 )
 
                 env = gym.make(
-                    self.isaaclab_env_id,
+                    self._isaaclab_env_id,
                     cfg=isaac_env_cfg,
                     render_mode="rgb_array",
                 ).unwrapped
